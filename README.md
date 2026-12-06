@@ -1,15 +1,15 @@
 # antigravity-ollama-worker
 
-A ToS-safe, zero-cloud-token local coding delegation worker for **Google Antigravity**, backed by the official `google-antigravity` Python SDK (`LocalOpenAIAgentConfig.lightweight()`) with optional plug-in support for a custom `mcp-harness` runtime.
+A ToS-safe local coding delegation **STDIO MCP server** for **Google Antigravity, Codex CLI / ChatGPT Desktop (Codex mode), Claude Code, Cursor, and Claude Desktop**. Backed by the `google-antigravity` Python SDK (`LocalOpenAIAgentConfig.lightweight()`) strictly as the local Ollama runner (no Antigravity IDE or cloud account required), with optional support for a custom `mcp-harness` runtime.
 
-Antigravity (cloud planner) writes a self-contained **Radical Spec** and delegates implementation, boilerplate, unit tests, and test-fix loops to a local **Ollama** model over STDIO MCP, then verifies the result via `git diff`.
+Your host coding agent writes a self-contained **Radical Spec** and delegates implementation, boilerplate, unit tests, and test-fix loops to a local **Ollama** model—auto-scaled to your host hardware and installed models—then verifies the result via `git diff`.
 
 ---
 
 ## Architecture
 
 ```text
-Antigravity (Cloud Planner)
+MCP Client / Host Agent (Antigravity, Codex, Claude Code, Cursor, Claude Desktop)
    │  STDIO JSON-RPC 2.0
    ▼
 ollama-worker/server.py
@@ -18,12 +18,13 @@ ollama-worker/server.py
    └── Default fallback (zero extra deps):
          mcp.server.mcpserver.MCPServer (bundled with google-antigravity)
    │
-   ├── @tool list_local_ollama_models
+   ├── @tool list_local_ollama_models (hardware fit annotations)
    ├── @tool get_worker_scaling_profile
-   ├── @tool delegate_coding_task  ──► WorkerSlotGate ──► Agent(LocalOpenAIAgentConfig) ──► Ollama
+   ├── @tool delegate_coding_task / start_coding_task / check_coding_task / cancel_coding_task
+   │         └──► WorkerSlotGate ──► Agent(LocalOpenAIAgentConfig) ──► Ollama
    ├── @resource ollama://models (includes host_profile)
    ├── @prompt radical_spec
-   ├── hardware.py (host profiling, OLLAMA_WORKER_* overrides, warnings & fcntl slot gate)
+   ├── hardware.py (host profiling, local overrides, OLLAMA_WORKER_* config & fcntl slot gate)
    └── policies.py (policy.allow_all() + policy.deny("run_command", ...))
 ```
 
@@ -37,7 +38,7 @@ If you use a custom MCP runtime implementing the `mcp-harness` interface (`mcp_h
 
 ## Quick Start
 
-1. **Create a virtual environment & install dependencies:**
+1. **Create a virtual environment (Python >=3.10) & install dependencies:**
    ```zsh
    cd ollama-worker
    python3 -m venv .venv
@@ -65,18 +66,23 @@ If you use a custom MCP runtime implementing the `mcp-harness` interface (`mcp_h
    ollama-worker/.venv/bin/python ollama-worker/test_worker.py
    ```
 
-4. **Install into Antigravity (Recommended: Toggleable Plugin, Single Source of Truth):**
-   Run the idempotent installer from the repo root to package `plugin/`, `.agents/`, and a host-tuned `mcp_config.json` into `~/.gemini/config/plugins/ollama-worker/`:
-   ```zsh
-   ./install_plugin.sh
-   ```
-   To customize parallelism/cores/memory or apply recommended Ollama daemon settings (`launchctl setenv` on macOS):
-   ```zsh
-   ./install_plugin.sh --max-cores 2 --max-parallel 2 --tune-ollama
-   ```
-   Re-run `./install_plugin.sh` after editing `.agents/skills/` or `.agents/rules/` to keep your global plugin synced without config drift. You can then enable or disable the entire bundle (MCP server, skill, and rule) from Antigravity's **Customizations** UI.
+4. **Connect to your MCP client:**
+   - **Codex CLI / ChatGPT Desktop (Codex mode), Claude Code, Cursor, or Claude Desktop:** Print copy-paste snippets with your resolved local paths:
+     ```zsh
+     ./install_plugin.sh --print-client-configs
+     ```
+     See [Using with Other MCP Clients](#using-with-other-mcp-clients-codex-cli-claude-code-cursor-claude-desktop) below for client-specific setup commands and GUI environment notes.
+   - **Google Antigravity (Recommended: Toggleable Plugin, Single Source of Truth):** Run the idempotent installer from the repo root to package `plugin/`, `.agents/`, and a host-tuned `mcp_config.json` into `~/.gemini/config/plugins/ollama-worker/`:
+     ```zsh
+     ./install_plugin.sh
+     ```
+     To customize parallelism/cores/memory or apply recommended Ollama daemon settings (`launchctl setenv` on macOS):
+     ```zsh
+     ./install_plugin.sh --max-cores 2 --max-parallel 2 --tune-ollama
+     ```
+     Re-run `./install_plugin.sh` after editing `.agents/skills/` or `.agents/rules/` to keep your global plugin synced without config drift. You can then enable or disable the entire bundle (MCP server, skill, and rule) from Antigravity's **Customizations** UI.
 
-   *(Alternative standalone config: preview resolved JSON with `sed "s|/path/to/antigravity-ollama-worker|$PWD|g" ollama-worker/mcp_config.snippet.json` and merge it into `~/.gemini/config/mcp_config.json`.)*
+     *(Alternative standalone config: preview resolved JSON with `sed "s|/path/to/antigravity-ollama-worker|$PWD|g" ollama-worker/mcp_config.snippet.json` and merge it into `~/.gemini/config/mcp_config.json`.)*
 
 ### Dynamic Host Scaling, Overrides & Warnings
 
