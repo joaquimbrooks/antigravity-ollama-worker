@@ -1,0 +1,16 @@
+# Example Modelfile for creating a 32K-context custom Ollama model (`gemma4-32k`).
+#
+# NOTE: This file is provided principally as an example implementation rather than
+# a mandatory default. By default, when `model=""` and `OLLAMA_WORKER_MODEL` is
+# unset, `ollama-worker` automatically selects the largest installed tool-capable
+# model that fits your host's `effective_memory_gb` with KV-cache headroom.
+#
+# Usage (optional):
+#   ollama pull gemma4:latest
+#   ollama create gemma4-32k -f examples/gemma4-32k/Modelfile
+
+FROM gemma4:latest
+
+# Expand context window to 32K tokens for multi-file Radical Specs (requires
+# sufficient GPU VRAM / unified memory for the larger KV cache).
+PARAMETER num_ctx 32768

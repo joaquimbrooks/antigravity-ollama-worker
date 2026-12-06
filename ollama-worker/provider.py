@@ -6,6 +6,7 @@ import asyncio
 import contextlib
 import inspect
 import json
+import math
 import os
 import re
 import time
@@ -20,6 +21,7 @@ from hardware import (
     WorkerScalingProfile,
     WorkerSlotGate,
     build_scaling_profile,
+    load_local_overrides,
 )
 from policies import build_worker_policies
 
@@ -41,6 +43,9 @@ except ImportError:
 DEFAULT_MODEL = "gemma4-32k:latest"
 DEFAULT_BASE_URL = "http://localhost:11434/v1"
 OLLAMA_TAGS_URL = "http://localhost:11434/api/tags"
+OLLAMA_SHOW_URL = "http://localhost:11434/api/show"
+KV_CACHE_HEADROOM_RATIO = 0.28
+_NON_TOOL_MODEL_MARKERS: tuple[str, ...] = ("embed", "minilm", "bge-", "gemma2:")
 DEFAULT_IDLE_TIMEOUT_SECONDS = 120.0
 DEFAULT_SYNC_MAX_WALL_SECONDS = 165.0
 DEFAULT_ASYNC_MAX_WALL_SECONDS = 600.0
@@ -63,7 +68,7 @@ def _parse_positive_float_env(name: str, default: float) -> float:
         value = float(raw)
     except ValueError:
         return default
-    return value if value > 0 else default
+    return value if math.isfinite(value) and value > 0 else default
 
 
 def _env_truthy(name: str) -> bool:
@@ -243,13 +248,15 @@ class OllamaWorkerCore:
         default_base_url: str | None = None,
         ollama_tags_url: str | None = None,
     ) -> None:
+        load_local_overrides()
         self.scaling_profile: WorkerScalingProfile = build_scaling_profile()
         self.slot_gate = WorkerSlotGate(
             max_slots=self.scaling_profile.max_parallel_workers
         )
+        self._explicit_default_model = (default_model or "").strip() or None
         self.default_model = (
-            default_model
-            or os.environ.get("OLLAMA_WORKER_MODEL")
+            self._explicit_default_model
+            or (os.environ.get("OLLAMA_WORKER_MODEL") or "").strip()
             or self.scaling_profile.recommended_single_model
             or DEFAULT_MODEL
         )
@@ -259,6 +266,11 @@ class OllamaWorkerCore:
         self.ollama_tags_url = (
             ollama_tags_url or os.environ.get("OLLAMA_TAGS_URL") or OLLAMA_TAGS_URL
         )
+        tags_url = self.ollama_tags_url.rstrip("/")
+        if tags_url.endswith("/api/tags"):
+            self.ollama_show_url = f"{tags_url[: -len('/api/tags')]}/api/show"
+        else:
+            self.ollama_show_url = OLLAMA_SHOW_URL
         self._jobs: dict[str, dict[str, Any]] = {}
         self._job_tasks: dict[str, asyncio.Task[None]] = {}
         self._active_agents: dict[str, Any] = {}
@@ -269,6 +281,103 @@ class OllamaWorkerCore:
         with urllib.request.urlopen(req, timeout=5.0) as resp:
             payload: dict[str, Any] = json.loads(resp.read().decode("utf-8"))
         return payload
+
+    def fetch_ollama_show(self, model_name: str) -> dict[str, Any]:
+        """Query the local Ollama /api/show endpoint for a model's metadata."""
+        body = json.dumps({"model": model_name, "name": model_name}).encode("utf-8")
+        req = urllib.request.Request(
+            self.ollama_show_url,
+            data=body,
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        with urllib.request.urlopen(req, timeout=3.0) as resp:
+            payload: dict[str, Any] = json.loads(resp.read().decode("utf-8"))
+        return payload
+
+    def model_fits_budget(self, size_bytes: int | float | None) -> bool | None:
+        """Return whether model weights fit in effective memory after KV-cache headroom."""
+        if size_bytes is None or isinstance(size_bytes, bool):
+            return None
+        try:
+            size_val = float(size_bytes)
+        except (TypeError, ValueError):
+            return None
+        if not math.isfinite(size_val) or size_val <= 0:
+            return None
+        budget_gb = self.scaling_profile.effective_memory_gb * (1.0 - KV_CACHE_HEADROOM_RATIO)
+        size_gb = size_val / (1024**3)
+        return size_gb <= budget_gb
+
+    def _is_model_tool_capable(self, model_name: str) -> bool:
+        """Return True if a model appears capable of structured tool calling."""
+        lowered = (model_name or "").strip().lower()
+        if not lowered:
+            return False
+        if any(marker in lowered for marker in _NON_TOOL_MODEL_MARKERS):
+            return False
+        try:
+            payload = self.fetch_ollama_show(model_name)
+        except Exception:  # noqa: BLE001
+            return True
+        if not isinstance(payload, dict):
+            return True
+        capabilities = payload.get("capabilities")
+        if isinstance(capabilities, list):
+            return "tools" in {str(cap).lower() for cap in capabilities}
+        template = payload.get("template")
+        if isinstance(template, str):
+            return ".Tools" in template or "tool_calls" in template
+        return True
+
+    def select_best_installed_model(self) -> str | None:
+        """Select the largest installed tool-capable model that fits within the memory budget."""
+        try:
+            payload = self.fetch_ollama_tags()
+        except Exception:  # noqa: BLE001
+            return None
+        models = payload.get("models") or []
+        candidates: list[tuple[str, float]] = []
+        for entry in models:
+            if not isinstance(entry, dict):
+                continue
+            name = str(entry.get("name") or "").strip()
+            size = entry.get("size")
+            if not name or isinstance(size, bool) or not isinstance(size, (int, float)) or size <= 0:
+                continue
+            if self.model_fits_budget(size) is not True:
+                continue
+            if not self._is_model_tool_capable(name):
+                continue
+            candidates.append((name, float(size)))
+        if not candidates:
+            return None
+        candidates.sort(
+            key=lambda item: (
+                -item[1],
+                1 if item[0].lower().startswith("qwen2.5-coder") else 0,
+                item[0],
+            )
+        )
+        return candidates[0][0]
+
+    def resolve_model(self, model: str = "") -> str:
+        """Resolve explicit model, env/constructor default, or best fitting installed model."""
+        explicit = (model or "").strip()
+        if explicit:
+            return explicit
+        if self._explicit_default_model:
+            return self._explicit_default_model
+        env_model = (os.environ.get("OLLAMA_WORKER_MODEL") or "").strip()
+        if env_model:
+            return env_model
+        try:
+            selected = self.select_best_installed_model()
+        except Exception:  # noqa: BLE001
+            selected = None
+        if selected:
+            return selected
+        return self.default_model
 
     def get_worker_scaling_profile(self) -> str:
         """Return detected host hardware profile, concurrency limits, and warnings."""
@@ -301,13 +410,21 @@ class OllamaWorkerCore:
         lines = [f"Installed local Ollama models ({len(models)}):"]
         for entry in models:
             model_name = entry.get("name", "<unknown>")
-            size_str = _format_size_gb(entry.get("size"))
+            size = entry.get("size")
+            size_str = _format_size_gb(size)
             details = entry.get("details") or {}
             param_size = details.get("parameter_size", "")
             quant = details.get("quantization_level", "")
             meta = ", ".join(part for part in (param_size, quant) if part)
             suffix = f" [{meta}]" if meta else ""
-            lines.append(f"- {model_name} ({size_str}){suffix}")
+            fit = self.model_fits_budget(size)
+            if fit is True:
+                fit_label = "[fits]"
+            elif fit is False:
+                fit_label = "[may spill to CPU]"
+            else:
+                fit_label = "[unknown fit]"
+            lines.append(f"- {model_name} ({size_str}){suffix} {fit_label}")
 
         lines.append("")
         lines.append(self.scaling_profile.format_summary())
@@ -768,7 +885,7 @@ class OllamaWorkerCore:
         Args:
         spec: Complete, self-contained Radical Spec (objective, file scope, contracts, ordered steps, and verification command).
         workspace_path: Absolute path to the target project workspace directory.
-        model: Local Ollama model tag (e.g. 'gemma4-32k:latest', 'qwen3:8b'). Leave empty to use provider default.
+        model: Local Ollama model tag (e.g. 'gemma4-32k:latest', 'qwen3:8b'). Leave empty to auto-select the best fitting installed tool-capable model.
         base_url: Local OpenAI-compatible Ollama endpoint URL. Leave empty to use provider default.
         idle_timeout_seconds: Max seconds without step/chunk activity before aborting (0 = default).
         max_wall_seconds: Max total seconds before aborting (0 = default).
@@ -778,7 +895,7 @@ class OllamaWorkerCore:
         if err is not None:
             return err
 
-        resolved_model = (model or "").strip() or self.default_model
+        resolved_model = await asyncio.to_thread(self.resolve_model, model)
         resolved_base_url = (base_url or "").strip() or self.default_base_url
         return await self._run_delegation(
             spec=spec,
@@ -806,7 +923,7 @@ class OllamaWorkerCore:
         if err is not None:
             return err
 
-        resolved_model = (model or "").strip() or self.default_model
+        resolved_model = await asyncio.to_thread(self.resolve_model, model)
         resolved_base_url = (base_url or "").strip() or self.default_base_url
         job_id = uuid.uuid4().hex[:10]
         now_ts = time.monotonic()
@@ -938,11 +1055,22 @@ class OllamaWorkerCore:
 
     def models_snapshot_json(self) -> str:
         """Return installed Ollama models (or connection diagnostic) serialized as JSON."""
+        fallback_resolved = (
+            self._explicit_default_model
+            or (os.environ.get("OLLAMA_WORKER_MODEL") or "").strip()
+            or self.default_model
+        )
         try:
             payload = self.fetch_ollama_tags()
+            try:
+                resolved_default = self.resolve_model()
+            except Exception:  # noqa: BLE001
+                resolved_default = fallback_resolved
             data: dict[str, Any] = {
                 "endpoint": self.ollama_tags_url,
                 "default_model": self.default_model,
+                "resolved_default_model": resolved_default,
+                "kv_cache_headroom_ratio": KV_CACHE_HEADROOM_RATIO,
                 "models": payload.get("models") or [],
                 "host_profile": self.scaling_profile.to_dict(),
             }
@@ -950,6 +1078,8 @@ class OllamaWorkerCore:
             data = {
                 "endpoint": self.ollama_tags_url,
                 "default_model": self.default_model,
+                "resolved_default_model": fallback_resolved,
+                "kv_cache_headroom_ratio": KV_CACHE_HEADROOM_RATIO,
                 "error": f"{type(exc).__name__}: {exc}",
                 "models": [],
                 "host_profile": self.scaling_profile.to_dict(),
@@ -1039,7 +1169,7 @@ if HAS_MCP_HARNESS:
             Args:
             spec: Complete, self-contained Radical Spec (objective, file scope, contracts, ordered steps, and verification command).
             workspace_path: Absolute path to the target project workspace directory.
-            model: Local Ollama model tag (e.g. 'gemma4-32k:latest', 'qwen2.5-coder:7b'). Leave empty to use provider default.
+            model: Local Ollama model tag (e.g. 'gemma4-32k:latest', 'qwen3:8b'). Leave empty to auto-select the best fitting installed tool-capable model.
             base_url: Local OpenAI-compatible Ollama endpoint URL. Leave empty to use provider default.
             idle_timeout_seconds: Max seconds without step/chunk activity before aborting (0 = default).
             max_wall_seconds: Max total seconds before aborting (0 = default).
@@ -1171,6 +1301,8 @@ __all__ = [
     "DEFAULT_MODEL",
     "DEFAULT_BASE_URL",
     "OLLAMA_TAGS_URL",
+    "OLLAMA_SHOW_URL",
+    "KV_CACHE_HEADROOM_RATIO",
     "HAS_MCP_HARNESS",
     "OllamaWorkerCore",
     "OllamaWorkerProvider",

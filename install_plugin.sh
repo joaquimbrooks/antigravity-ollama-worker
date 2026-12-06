@@ -10,7 +10,12 @@ MEMORY_GB=""
 CONTEXT_LENGTH=""
 MODEL=""
 PARALLEL_MODEL=""
+DISABLE_THINKING=""
+IDLE_TIMEOUT=""
+SYNC_MAX_WALL=""
+MAX_WALL=""
 TUNE_OLLAMA="false"
+PRINT_CLIENT_CONFIGS="false"
 
 usage() {
   cat <<'EOF'
@@ -24,7 +29,12 @@ Options:
   --context-length <N>      Override OLLAMA_WORKER_CONTEXT_LENGTH (>= 4096)
   --model <tag>             Override OLLAMA_WORKER_MODEL (single worker default)
   --parallel-model <tag>    Override OLLAMA_WORKER_PARALLEL_MODEL (concurrent subagents)
+  --disable-thinking        Persist OLLAMA_WORKER_DISABLE_THINKING=1 in mcp_config.json
+  --idle-timeout <S>        Persist OLLAMA_WORKER_IDLE_TIMEOUT_SECONDS (alias: --idle-timeout-seconds)
+  --sync-max-wall <S>       Persist OLLAMA_WORKER_SYNC_MAX_WALL_SECONDS (alias: --sync-max-wall-seconds)
+  --max-wall <S>            Persist OLLAMA_WORKER_MAX_WALL_SECONDS (alias: --max-wall-seconds)
   --tune-ollama             Apply recommended OLLAMA_* daemon settings (launchctl on macOS)
+  --print-client-configs    Print resolved MCP snippets for Codex, Claude Code, Cursor & Claude Desktop without installing
   -h, --help                Show this help message
 EOF
 }
@@ -38,21 +48,25 @@ while [[ $# -gt 0 ]]; do
       ;;
     --max-parallel)
       [[ $# -ge 2 ]] || { echo "Error: --max-parallel requires a value." >&2; exit 1; }
+      [[ -n "${2//[[:space:]]/}" ]] || { echo "Error: --max-parallel must be an integer >= 1." >&2; exit 1; }
       MAX_PARALLEL="$2"
       shift 2
       ;;
     --max-cores)
       [[ $# -ge 2 ]] || { echo "Error: --max-cores requires a value." >&2; exit 1; }
+      [[ -n "${2//[[:space:]]/}" ]] || { echo "Error: --max-cores must be an integer >= 1." >&2; exit 1; }
       MAX_CORES="$2"
       shift 2
       ;;
     --memory-gb)
       [[ $# -ge 2 ]] || { echo "Error: --memory-gb requires a value." >&2; exit 1; }
+      [[ -n "${2//[[:space:]]/}" ]] || { echo "Error: --memory-gb must be a finite number > 0." >&2; exit 1; }
       MEMORY_GB="$2"
       shift 2
       ;;
     --context-length)
       [[ $# -ge 2 ]] || { echo "Error: --context-length requires a value." >&2; exit 1; }
+      [[ -n "${2//[[:space:]]/}" ]] || { echo "Error: --context-length must be an integer >= 4096." >&2; exit 1; }
       CONTEXT_LENGTH="$2"
       shift 2
       ;;
@@ -66,8 +80,34 @@ while [[ $# -gt 0 ]]; do
       PARALLEL_MODEL="$2"
       shift 2
       ;;
+    --disable-thinking)
+      DISABLE_THINKING="1"
+      shift
+      ;;
+    --idle-timeout|--idle-timeout-seconds)
+      [[ $# -ge 2 ]] || { echo "Error: $1 requires a value." >&2; exit 1; }
+      [[ -n "${2//[[:space:]]/}" ]] || { echo "Error: $1 must be a finite number > 0." >&2; exit 1; }
+      IDLE_TIMEOUT="$2"
+      shift 2
+      ;;
+    --sync-max-wall|--sync-max-wall-seconds)
+      [[ $# -ge 2 ]] || { echo "Error: $1 requires a value." >&2; exit 1; }
+      [[ -n "${2//[[:space:]]/}" ]] || { echo "Error: $1 must be a finite number > 0." >&2; exit 1; }
+      SYNC_MAX_WALL="$2"
+      shift 2
+      ;;
+    --max-wall|--max-wall-seconds)
+      [[ $# -ge 2 ]] || { echo "Error: $1 requires a value." >&2; exit 1; }
+      [[ -n "${2//[[:space:]]/}" ]] || { echo "Error: $1 must be a finite number > 0." >&2; exit 1; }
+      MAX_WALL="$2"
+      shift 2
+      ;;
     --tune-ollama)
       TUNE_OLLAMA="true"
+      shift
+      ;;
+    --print-client-configs)
+      PRINT_CLIENT_CONFIGS="true"
       shift
       ;;
     -h|--help)
@@ -82,7 +122,153 @@ while [[ $# -gt 0 ]]; do
   esac
 done
 
+MAX_PARALLEL="${MAX_PARALLEL}" \
+MAX_CORES="${MAX_CORES}" \
+MEMORY_GB="${MEMORY_GB}" \
+CONTEXT_LENGTH="${CONTEXT_LENGTH}" \
+IDLE_TIMEOUT="${IDLE_TIMEOUT}" \
+SYNC_MAX_WALL="${SYNC_MAX_WALL}" \
+MAX_WALL="${MAX_WALL}" \
+python3 - <<'PY'
+import math
+import os
+import re
+import sys
+
+INT_SPECS = [
+    ("MAX_PARALLEL", "--max-parallel", 1),
+    ("MAX_CORES", "--max-cores", 1),
+    ("CONTEXT_LENGTH", "--context-length", 4096),
+]
+
+FLOAT_SPECS = [
+    ("MEMORY_GB", "--memory-gb"),
+    ("IDLE_TIMEOUT", "--idle-timeout / --idle-timeout-seconds"),
+    ("SYNC_MAX_WALL", "--sync-max-wall / --sync-max-wall-seconds"),
+    ("MAX_WALL", "--max-wall / --max-wall-seconds"),
+]
+
+for env_key, flag_name, minimum in INT_SPECS:
+    raw = os.environ.get(env_key, "").strip()
+    if not raw:
+        continue
+    if not re.fullmatch(r"[+-]?\d+", raw):
+        print(
+            f"Error: {flag_name} must be an integer >= {minimum} (got: {raw!r}).",
+            file=sys.stderr,
+        )
+        sys.exit(1)
+    value = int(raw)
+    if value < minimum:
+        print(
+            f"Error: {flag_name} must be an integer >= {minimum} (got: {raw!r}).",
+            file=sys.stderr,
+        )
+        sys.exit(1)
+
+for env_key, flag_name in FLOAT_SPECS:
+    raw = os.environ.get(env_key, "").strip()
+    if not raw:
+        continue
+    if "_" in raw:
+        print(
+            f"Error: {flag_name} must be a finite number > 0 (got: {raw!r}).",
+            file=sys.stderr,
+        )
+        sys.exit(1)
+    try:
+        value = float(raw)
+    except ValueError:
+        print(
+            f"Error: {flag_name} must be a finite number > 0 (got: {raw!r}).",
+            file=sys.stderr,
+        )
+        sys.exit(1)
+    if not math.isfinite(value) or value <= 0:
+        print(
+            f"Error: {flag_name} must be a finite number > 0 (got: {raw!r}).",
+            file=sys.stderr,
+        )
+        sys.exit(1)
+PY
+
 VENV_PYTHON="${REPO_ROOT}/ollama-worker/.venv/bin/python"
+SERVER_SCRIPT="${REPO_ROOT}/ollama-worker/server.py"
+
+if [[ "${PRINT_CLIENT_CONFIGS}" == "true" ]]; then
+  MAX_PARALLEL="${MAX_PARALLEL}" \
+  MAX_CORES="${MAX_CORES}" \
+  MEMORY_GB="${MEMORY_GB}" \
+  CONTEXT_LENGTH="${CONTEXT_LENGTH}" \
+  MODEL="${MODEL}" \
+  PARALLEL_MODEL="${PARALLEL_MODEL}" \
+  DISABLE_THINKING="${DISABLE_THINKING}" \
+  IDLE_TIMEOUT="${IDLE_TIMEOUT}" \
+  SYNC_MAX_WALL="${SYNC_MAX_WALL}" \
+  MAX_WALL="${MAX_WALL}" \
+  python3 - "${VENV_PYTHON}" "${SERVER_SCRIPT}" <<'PY'
+import json
+import os
+import shlex
+import sys
+
+py_bin, server_py = sys.argv[1], sys.argv[2]
+
+env_map = {
+    k: v
+    for k, v in {
+        "OLLAMA_WORKER_MAX_PARALLEL": os.environ.get("MAX_PARALLEL", "").strip(),
+        "OLLAMA_WORKER_MAX_CORES": os.environ.get("MAX_CORES", "").strip(),
+        "OLLAMA_WORKER_MEMORY_GB": os.environ.get("MEMORY_GB", "").strip(),
+        "OLLAMA_WORKER_CONTEXT_LENGTH": os.environ.get("CONTEXT_LENGTH", "").strip(),
+        "OLLAMA_WORKER_MODEL": os.environ.get("MODEL", "").strip(),
+        "OLLAMA_WORKER_PARALLEL_MODEL": os.environ.get("PARALLEL_MODEL", "").strip(),
+        "OLLAMA_WORKER_DISABLE_THINKING": os.environ.get("DISABLE_THINKING", "").strip(),
+        "OLLAMA_WORKER_IDLE_TIMEOUT_SECONDS": os.environ.get("IDLE_TIMEOUT", "").strip(),
+        "OLLAMA_WORKER_SYNC_MAX_WALL_SECONDS": os.environ.get("SYNC_MAX_WALL", "").strip(),
+        "OLLAMA_WORKER_MAX_WALL_SECONDS": os.environ.get("MAX_WALL", "").strip(),
+    }.items()
+    if v
+}
+
+q_py = shlex.quote(py_bin)
+q_srv = shlex.quote(server_py)
+
+print("=== 1. Codex CLI / ChatGPT Desktop Codex (Work) Mode ===")
+print("# CLI:")
+print(f"codex mcp add ollama-worker -- {q_py} {q_srv}")
+print("")
+print("# ~/.codex/config.toml:")
+print("[mcp_servers.ollama-worker]")
+print(f"command = {json.dumps(py_bin)}")
+print(f"args = [{json.dumps(server_py)}]")
+if env_map:
+    print("")
+    print("[mcp_servers.ollama-worker.env]")
+    for k, v in env_map.items():
+        print(f"{k} = {json.dumps(v)}")
+
+print("")
+print("=== 2. Claude Code ===")
+print("# CLI:")
+print(f"claude mcp add ollama-worker -- {q_py} {q_srv}")
+print("")
+print("# .mcp.json (project) or ~/.claude.json (user):")
+claude_entry = {"type": "stdio", "command": py_bin, "args": [server_py]}
+if env_map:
+    claude_entry["env"] = env_map
+print(json.dumps({"mcpServers": {"ollama-worker": claude_entry}}, indent=2))
+
+print("")
+print("=== 3. Cursor (~/.cursor/mcp.json or .cursor/mcp.json) / Claude Desktop (claude_desktop_config.json) ===")
+desktop_entry = {"command": py_bin, "args": [server_py]}
+if env_map:
+    desktop_entry["env"] = env_map
+print(json.dumps({"mcpServers": {"ollama-worker": desktop_entry}}, indent=2))
+PY
+  exit 0
+fi
+
 if [[ ! -x "${VENV_PYTHON}" ]]; then
   echo "Warning: ${VENV_PYTHON} not found or not executable yet." >&2
   echo "Create the venv first before enabling the MCP server in Antigravity." >&2
@@ -130,6 +316,10 @@ MEMORY_GB="${MEMORY_GB}" \
 CONTEXT_LENGTH="${CONTEXT_LENGTH}" \
 MODEL="${MODEL}" \
 PARALLEL_MODEL="${PARALLEL_MODEL}" \
+DISABLE_THINKING="${DISABLE_THINKING}" \
+IDLE_TIMEOUT="${IDLE_TIMEOUT}" \
+SYNC_MAX_WALL="${SYNC_MAX_WALL}" \
+MAX_WALL="${MAX_WALL}" \
 python3 - "${REPO_ROOT}/ollama-worker/mcp_config.snippet.json" "${TARGET_DIR}/mcp_config.json" "${REPO_ROOT}" <<'PY'
 import json
 import os
@@ -154,6 +344,10 @@ explicit_map = {
     "OLLAMA_WORKER_CONTEXT_LENGTH": os.environ.get("CONTEXT_LENGTH", "").strip(),
     "OLLAMA_WORKER_MODEL": os.environ.get("MODEL", "").strip(),
     "OLLAMA_WORKER_PARALLEL_MODEL": os.environ.get("PARALLEL_MODEL", "").strip(),
+    "OLLAMA_WORKER_DISABLE_THINKING": os.environ.get("DISABLE_THINKING", "").strip(),
+    "OLLAMA_WORKER_IDLE_TIMEOUT_SECONDS": os.environ.get("IDLE_TIMEOUT", "").strip(),
+    "OLLAMA_WORKER_SYNC_MAX_WALL_SECONDS": os.environ.get("SYNC_MAX_WALL", "").strip(),
+    "OLLAMA_WORKER_MAX_WALL_SECONDS": os.environ.get("MAX_WALL", "").strip(),
 }
 for key, val in explicit_map.items():
     if val:

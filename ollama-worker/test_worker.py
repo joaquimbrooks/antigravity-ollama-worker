@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import json
+import os
 import subprocess
 import sys
 import tempfile
@@ -12,6 +13,7 @@ import time
 import urllib.error
 import urllib.request
 from pathlib import Path
+from unittest.mock import patch
 
 from google.antigravity import Agent, LocalOpenAIAgentConfig, types
 from google.antigravity.hooks import hooks, policy
@@ -27,6 +29,12 @@ import server  # noqa: E402
 async def verify_mcpserver_fallback() -> bool:
     """Verify the zero-extra-dependency MCPServer fallback registers tools, resource, and prompt."""
     mcp_srv = server.create_mcpserver_fallback()
+
+    if not server.SERVER_INSTRUCTIONS.strip() or getattr(mcp_srv, "instructions", None) != server.SERVER_INSTRUCTIONS:
+        print(
+            f"[FAIL] MCPServer fallback instructions mismatch: {getattr(mcp_srv, 'instructions', None)!r}"
+        )
+        return False
 
     tools = {t.name: t for t in await mcp_srv.list_tools()}
     expected_tools = {
@@ -467,12 +475,114 @@ async def verify_hardware_and_scaling() -> bool:
     )
     prof_64gb = hardware.build_scaling_profile(hardware=hw_64gb, env={})
     if (
-        prof_64gb.tier != "high-48gb+"
-        or prof_64gb.max_parallel_workers != 4
-        or prof_64gb.recommended_context_length != 65536
+        prof_64gb.tier != "high-64gb"
+        or prof_64gb.max_parallel_workers != 6
+        or prof_64gb.recommended_context_length != 98304
+        or prof_64gb.recommended_single_model == "qwen2.5-coder:14b"
+        or prof_64gb.recommended_parallel_model == "qwen2.5-coder:14b"
     ):
         print(f"[FAIL] Unexpected high 64GB scaling profile: {prof_64gb}")
         return False
+
+    hw_48gb = hardware.HostHardware(
+        os_name="Darwin",
+        arch="arm64",
+        cpu_brand="Apple M4 Max",
+        logical_cores=16,
+        perf_cores=12,
+        total_ram_gb=48.0,
+        gpu_vram_gb=None,
+        is_unified_memory=True,
+    )
+    prof_48gb = hardware.build_scaling_profile(hardware=hw_48gb, env={})
+    if (
+        prof_48gb.tier != "high-48gb"
+        or prof_48gb.max_parallel_workers != 4
+        or prof_48gb.recommended_context_length != 65536
+        or prof_48gb.recommended_single_model == "qwen2.5-coder:14b"
+        or prof_48gb.recommended_parallel_model == "qwen2.5-coder:14b"
+    ):
+        print(f"[FAIL] Unexpected high 48GB scaling profile: {prof_48gb}")
+        return False
+
+    hw_96gb = hardware.HostHardware(
+        os_name="Darwin",
+        arch="arm64",
+        cpu_brand="Apple M3 Ultra",
+        logical_cores=24,
+        perf_cores=16,
+        total_ram_gb=96.0,
+        gpu_vram_gb=None,
+        is_unified_memory=True,
+    )
+    prof_96gb = hardware.build_scaling_profile(hardware=hw_96gb, env={})
+    if (
+        prof_96gb.tier != "ultra-96gb+"
+        or prof_96gb.max_parallel_workers != 8
+        or prof_96gb.recommended_context_length != 131072
+        or prof_96gb.recommended_ollama_max_loaded_models != 3
+        or prof_96gb.recommended_single_model == "qwen2.5-coder:14b"
+        or prof_96gb.recommended_parallel_model == "qwen2.5-coder:14b"
+    ):
+        print(f"[FAIL] Unexpected ultra 96GB+ scaling profile: {prof_96gb}")
+        return False
+
+    # Cross-OS & multi-GPU nvidia-smi probing (Windows & Linux) + non-unified no-GPU warnings
+    def _fake_win_cmd(cmd: list[str]) -> str:
+        if cmd and "nvidia-smi" in cmd[0]:
+            return "12288\n12288"
+        return ""
+
+    with (
+        patch.object(hardware.platform, "system", return_value="Windows"),
+        patch.object(hardware.platform, "machine", return_value="AMD64"),
+        patch.object(hardware, "_detect_windows_ram_gb", return_value=32.0),
+        patch.object(hardware, "_run_short_command", side_effect=_fake_win_cmd),
+    ):
+        hw_win = hardware.detect_host_hardware()
+    if (
+        hw_win.os_name != "Windows"
+        or hw_win.total_ram_gb != 32.0
+        or hw_win.gpu_vram_gb != 24.0
+        or hw_win.is_unified_memory is not False
+    ):
+        print(f"[FAIL] Expected Windows multi-GPU VRAM sum 24.0 GB, got: {hw_win}")
+        return False
+
+    def _fake_linux_cmd(cmd: list[str]) -> str:
+        if cmd and "nvidia-smi" in cmd[0]:
+            return "16384\n16384"
+        return ""
+
+    with (
+        patch.object(hardware.platform, "system", return_value="Linux"),
+        patch.object(hardware.platform, "machine", return_value="x86_64"),
+        patch.object(hardware, "_run_short_command", side_effect=_fake_linux_cmd),
+    ):
+        hw_linux = hardware.detect_host_hardware()
+    if (
+        hw_linux.os_name != "Linux"
+        or hw_linux.gpu_vram_gb != 32.0
+        or hw_linux.is_unified_memory is not False
+    ):
+        print(f"[FAIL] Expected Linux multi-GPU VRAM sum 32.0 GB, got: {hw_linux}")
+        return False
+
+    for os_label in ("Linux", "Windows"):
+        hw_no_gpu = hardware.HostHardware(
+            os_name=os_label,
+            arch="x86_64",
+            cpu_brand="Generic CPU",
+            logical_cores=8,
+            perf_cores=None,
+            total_ram_gb=32.0,
+            gpu_vram_gb=None,
+            is_unified_memory=False,
+        )
+        prof_no_gpu = hardware.build_scaling_profile(hardware=hw_no_gpu, env={})
+        if not any("no dedicated gpu vram" in w.lower() for w in prof_no_gpu.warnings):
+            print(f"[FAIL] Expected no-GPU fallback warning on {os_label}: {prof_no_gpu.warnings}")
+            return False
 
     # 2. Override checks & malformed input resilience
     prof_capped = hardware.build_scaling_profile(
@@ -535,6 +645,19 @@ async def verify_hardware_and_scaling() -> bool:
     ):
         print(f"[FAIL] Unexpected custom override / warning behavior: {prof_custom}")
         return False
+
+    prof_inf_mem = hardware.build_scaling_profile(
+        hardware=hw_16gb,
+        env={"OLLAMA_WORKER_MEMORY_GB": "inf"},
+    )
+    if (
+        prof_inf_mem.effective_memory_gb != 16.0
+        or "OLLAMA_WORKER_MEMORY_GB" in prof_inf_mem.overrides_applied
+        or not any("invalid" in w.lower() and "finite" in w.lower() for w in prof_inf_mem.warnings)
+    ):
+        print(f"[FAIL] Expected OLLAMA_WORKER_MEMORY_GB='inf' to be ignored with warning: {prof_inf_mem}")
+        return False
+    json.dumps(prof_inf_mem.to_dict(), allow_nan=False)
 
     # 3. WorkerSlotGate concurrency + workspace collision checks
     with tempfile.TemporaryDirectory(prefix="ollama_slot_gate_") as lock_dir:
@@ -1015,6 +1138,211 @@ async def verify_worker_reliability_fixes() -> bool:
     return True
 
 
+async def verify_installed_model_matching() -> bool:
+    """Verify inventory- and budget-aware model selection and [fits]/[may spill to CPU] listing."""
+    import hardware
+    import provider
+
+    hw_16gb = hardware.HostHardware(
+        os_name="Darwin",
+        arch="arm64",
+        cpu_brand="Apple M1",
+        logical_cores=8,
+        perf_cores=4,
+        total_ram_gb=16.0,
+        gpu_vram_gb=None,
+        is_unified_memory=True,
+    )
+
+    with (
+        patch.dict(os.environ, {}, clear=False),
+        patch.object(provider, "load_local_overrides", return_value={}),
+    ):
+        os.environ.pop("OLLAMA_WORKER_MODEL", None)
+        core = provider.OllamaWorkerCore()
+        core.scaling_profile = hardware.build_scaling_profile(hardware=hw_16gb, env={})
+        core._explicit_default_model = None
+        core.default_model = core.scaling_profile.recommended_single_model
+
+        gib = 1024**3
+        fake_tags = {
+            "models": [
+                {"name": "nomic-embed-text:latest", "size": int(0.3 * gib)},
+                {"name": "gemma2:9b", "size": int(5.0 * gib)},
+                {"name": "completion-only:7b", "size": int(9.5 * gib)},
+                {"name": "qwen3:8b", "size": int(4.9 * gib)},
+                {"name": "gemma4-32k:latest", "size": int(8.9 * gib)},
+                {"name": "qwen3:14b", "size": int(14.0 * gib)},
+            ]
+        }
+
+        def _fake_show(model_name: str) -> dict[str, object]:
+            if model_name == "completion-only:7b":
+                return {"capabilities": ["completion"]}
+            return {"capabilities": ["completion", "tools"]}
+
+        core.fetch_ollama_tags = lambda: fake_tags  # type: ignore[method-assign]
+        core.fetch_ollama_show = _fake_show  # type: ignore[method-assign]
+
+        auto_selected = core.resolve_model("")
+        if auto_selected != "gemma4-32k:latest":
+            print(
+                f"[FAIL] Expected largest fitting tool-capable model 'gemma4-32k:latest', got {auto_selected!r}"
+            )
+            return False
+
+        explicit_selected = core.resolve_model("qwen3:8b")
+        if explicit_selected != "qwen3:8b":
+            print(f"[FAIL] Explicit model override failed, got {explicit_selected!r}")
+            return False
+
+        os.environ["OLLAMA_WORKER_MODEL"] = "custom-env:7b"
+        env_selected = core.resolve_model("")
+        if env_selected != "custom-env:7b":
+            print(f"[FAIL] OLLAMA_WORKER_MODEL precedence failed, got {env_selected!r}")
+            return False
+        os.environ.pop("OLLAMA_WORKER_MODEL", None)
+
+        listing = core.list_local_ollama_models()
+        lines_by_model = {
+            line.split(" ", 2)[1]: line
+            for line in listing.splitlines()
+            if line.startswith("- ") and len(line.split(" ", 2)) >= 2
+        }
+        if "[fits]" not in lines_by_model.get("gemma4-32k:latest", ""):
+            print(f"[FAIL] Expected [fits] annotation on gemma4-32k:latest:\n{listing}")
+            return False
+        if "[may spill to CPU]" not in lines_by_model.get("qwen3:14b", ""):
+            print(f"[FAIL] Expected [may spill to CPU] annotation on qwen3:14b:\n{listing}")
+            return False
+
+    print("[PASS] Installed model auto-selection, precedence, and fit annotations verified.")
+    return True
+
+
+async def verify_local_overrides_and_installer() -> bool:
+    """Verify load_local_overrides() precedence and install_plugin.sh flags/client snippets."""
+    import hardware
+
+    with tempfile.TemporaryDirectory(prefix="ollama_overrides_") as tmpdir:
+        tmp_path = Path(tmpdir)
+        (tmp_path / ".env.local").write_text(
+            "# Comment line\n"
+            "\n"
+            "OLLAMA_WORKER_MODEL=from-dotenv:7b\n"
+            'export OLLAMA_WORKER_DISABLE_THINKING="1"\n'
+            "OLLAMA_WORKER_IDLE_TIMEOUT_SECONDS=95\n",
+            encoding="utf-8",
+        )
+        (tmp_path / "worker.local.json").write_text(
+            json.dumps(
+                {
+                    "OLLAMA_WORKER_MAX_WALL_SECONDS": 450,
+                    "OLLAMA_WORKER_MODEL": "from-json:7b",
+                }
+            ),
+            encoding="utf-8",
+        )
+        env: dict[str, str] = {
+            "OLLAMA_WORKER_MODEL": "explicit-env:7b",
+            "OLLAMA_WORKER_DISABLE_THINKING": "",
+        }
+        hardware.load_local_overrides(worker_dir=tmp_path, environ=env)
+        if (
+            env.get("OLLAMA_WORKER_MODEL") != "explicit-env:7b"
+            or env.get("OLLAMA_WORKER_DISABLE_THINKING") != "1"
+            or env.get("OLLAMA_WORKER_IDLE_TIMEOUT_SECONDS") != "95"
+            or env.get("OLLAMA_WORKER_MAX_WALL_SECONDS") != "450"
+        ):
+            print(f"[FAIL] Unexpected load_local_overrides result: {env}")
+            return False
+
+    repo_root = WORKER_DIR.parent
+    installer = repo_root / "install_plugin.sh"
+
+    with tempfile.TemporaryDirectory(prefix="ollama_installer_") as target_dir:
+        proc = subprocess.run(
+            [
+                "bash",
+                str(installer),
+                "--disable-thinking",
+                "--idle-timeout",
+                "90",
+                "--sync-max-wall",
+                "150",
+                "--max-wall",
+                "500",
+                "--target",
+                target_dir,
+            ],
+            text=True,
+            capture_output=True,
+            timeout=20,
+            check=False,
+        )
+        if proc.returncode != 0:
+            print(f"[FAIL] install_plugin.sh exited {proc.returncode}: {proc.stderr}")
+            return False
+
+        mcp_cfg_path = Path(target_dir) / "mcp_config.json"
+        skill_dst_path = Path(target_dir) / "skills" / "radical-spec-delegate" / "SKILL.md"
+        if not mcp_cfg_path.is_file() or not skill_dst_path.is_file():
+            print(f"[FAIL] Missing installed artifacts in {target_dir}")
+            return False
+
+        mcp_cfg = json.loads(mcp_cfg_path.read_text(encoding="utf-8"))
+        srv_env = mcp_cfg.get("mcpServers", {}).get("ollama-worker", {}).get("env", {})
+        if (
+            srv_env.get("OLLAMA_WORKER_DISABLE_THINKING") != "1"
+            or srv_env.get("OLLAMA_WORKER_IDLE_TIMEOUT_SECONDS") != "90"
+            or srv_env.get("OLLAMA_WORKER_SYNC_MAX_WALL_SECONDS") != "150"
+            or srv_env.get("OLLAMA_WORKER_MAX_WALL_SECONDS") != "500"
+        ):
+            print(f"[FAIL] Unexpected mcp_config.json env from install_plugin.sh: {srv_env}")
+            return False
+
+    print_proc = subprocess.run(
+        ["bash", str(installer), "--print-client-configs"],
+        text=True,
+        capture_output=True,
+        timeout=15,
+        check=False,
+    )
+    if print_proc.returncode != 0:
+        print(f"[FAIL] install_plugin.sh --print-client-configs exited {print_proc.returncode}: {print_proc.stderr}")
+        return False
+    for snippet in ("[mcp_servers.ollama-worker]", "claude mcp add", '"mcpServers"'):
+        if snippet not in print_proc.stdout:
+            print(f"[FAIL] --print-client-configs missing {snippet!r}:\n{print_proc.stdout}")
+            return False
+
+    with tempfile.TemporaryDirectory(prefix="ollama_installer_bad_") as bad_parent:
+        invalid_cases = [
+            ["--idle-timeout", "abc"],
+            ["--max-parallel", "0"],
+            ["--memory-gb", "inf"],
+            ["--context-length", "1024"],
+        ]
+        for idx, bad_args in enumerate(invalid_cases):
+            bad_target = Path(bad_parent) / f"target_{idx}"
+            bad_proc = subprocess.run(
+                ["bash", str(installer), *bad_args, "--target", str(bad_target)],
+                text=True,
+                capture_output=True,
+                timeout=15,
+                check=False,
+            )
+            if bad_proc.returncode == 0 or bad_target.exists():
+                print(
+                    f"[FAIL] Expected install_plugin.sh to fail before creating target for {bad_args}: "
+                    f"rc={bad_proc.returncode}, target_exists={bad_target.exists()}"
+                )
+                return False
+
+    print("[PASS] Local overrides and install_plugin.sh flags/client snippets verified.")
+    return True
+
+
 async def main() -> int:
     parser = argparse.ArgumentParser(description="Smoke-test ollama-worker.")
     parser.add_argument(
@@ -1051,6 +1379,12 @@ async def main() -> int:
         return 1
 
     if not await verify_worker_reliability_fixes():
+        return 1
+
+    if not await verify_installed_model_matching():
+        return 1
+
+    if not await verify_local_overrides_and_installer():
         return 1
 
     if args.offline_only:

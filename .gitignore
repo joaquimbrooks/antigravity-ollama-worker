@@ -20,3 +20,7 @@ dist/
 .DS_Store
 .vscode/
 .idea/
+
+# Local Experimentation Overrides
+ollama-worker/.env.local
+ollama-worker/worker.local.json

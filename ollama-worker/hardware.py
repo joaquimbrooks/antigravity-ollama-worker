@@ -8,12 +8,13 @@ from contextlib import asynccontextmanager
 import ctypes
 from dataclasses import asdict, dataclass
 import json
+import math
 import os
 from pathlib import Path
 import platform
 import subprocess
 import tempfile
-from typing import Any, AsyncIterator, Mapping
+from typing import Any, AsyncIterator, Mapping, MutableMapping
 
 try:
     import fcntl
@@ -86,6 +87,36 @@ def _detect_macos_hardware(arch: str, fallback_cores: int) -> tuple[str, int, in
     return cpu_brand, (ncpu or fallback_cores), perf_cores, total_ram_gb, is_unified
 
 
+def _detect_nvidia_vram_gb() -> float | None:
+    """Query nvidia-smi for GPU VRAM across all GPUs and return total VRAM in GiB."""
+    cmd_args = ["--query-gpu=memory.total", "--format=csv,noheader,nounits"]
+    nvidia_out = _run_short_command(["nvidia-smi", *cmd_args])
+    if not nvidia_out and platform.system() == "Windows":
+        nvsmi_exe = (
+            Path(os.environ.get("ProgramFiles", r"C:\Program Files"))
+            / "NVIDIA Corporation"
+            / "NVSMI"
+            / "nvidia-smi.exe"
+        )
+        if nvsmi_exe.exists():
+            nvidia_out = _run_short_command([str(nvsmi_exe), *cmd_args])
+
+    if not nvidia_out:
+        return None
+
+    vram_mib_values: list[float] = []
+    for line in nvidia_out.splitlines():
+        try:
+            mib = float(line.strip())
+            if math.isfinite(mib) and mib > 0:
+                vram_mib_values.append(mib)
+        except ValueError:
+            continue
+    if not vram_mib_values:
+        return None
+    return round(sum(vram_mib_values) / 1024.0, 2)
+
+
 def _detect_linux_hardware(arch: str, fallback_cores: int) -> tuple[str, int, float, float | None]:
     cpu_brand = platform.processor() or arch
     total_ram_gb = DEFAULT_FALLBACK_RAM_GB
@@ -102,21 +133,7 @@ def _detect_linux_hardware(arch: str, fallback_cores: int) -> tuple[str, int, fl
     except OSError:
         pass
 
-    gpu_vram_gb: float | None = None
-    nvidia_out = _run_short_command(
-        ["nvidia-smi", "--query-gpu=memory.total", "--format=csv,noheader,nounits"]
-    )
-    if nvidia_out:
-        vram_mib_values: list[float] = []
-        for line in nvidia_out.splitlines():
-            try:
-                mib = float(line.strip())
-                if mib > 0:
-                    vram_mib_values.append(mib)
-            except ValueError:
-                continue
-        if vram_mib_values:
-            gpu_vram_gb = round(max(vram_mib_values) / 1024.0, 2)
+    gpu_vram_gb = _detect_nvidia_vram_gb()
 
     return cpu_brand, fallback_cores, total_ram_gb, gpu_vram_gb
 
@@ -175,6 +192,7 @@ def detect_host_hardware() -> HostHardware:
             )
         elif os_name == "Windows":
             total_ram_gb = _detect_windows_ram_gb()
+            gpu_vram_gb = _detect_nvidia_vram_gb()
     except Exception:  # noqa: BLE001
         pass
 
@@ -267,16 +285,23 @@ def build_scaling_profile(
     overrides_applied: dict[str, str] = {}
     warnings: list[str] = []
 
+    if not hw.is_unified_memory and (hw.gpu_vram_gb is None or hw.gpu_vram_gb <= 0):
+        warnings.append(
+            f"No dedicated GPU VRAM detected on non-unified {hw.os_name} host; falling back to "
+            f"system RAM ({hw.total_ram_gb:.1f} GB). Do not mistake CPU-only RAM for GPU VRAM—"
+            "set OLLAMA_WORKER_MEMORY_GB to cap the memory budget if running CPU-only or with partial offload."
+        )
+
     raw_mem = (environ.get("OLLAMA_WORKER_MEMORY_GB") or "").strip()
     if raw_mem:
         try:
             parsed_mem = float(raw_mem)
-            if parsed_mem > 0:
+            if math.isfinite(parsed_mem) and parsed_mem > 0:
                 effective_memory_gb = parsed_mem
                 overrides_applied["OLLAMA_WORKER_MEMORY_GB"] = raw_mem
             else:
                 warnings.append(
-                    f"Ignored invalid OLLAMA_WORKER_MEMORY_GB={raw_mem!r} (must be > 0)."
+                    f"Ignored invalid OLLAMA_WORKER_MEMORY_GB={raw_mem!r} (must be finite and > 0)."
                 )
         except ValueError:
             warnings.append(
@@ -349,12 +374,26 @@ def build_scaling_profile(
         ctx = 32768
         single_model = "gemma4-32k:latest"
         parallel_model = "gemma4-32k:latest"
-    else:
-        tier = "high-48gb+"
+    elif effective_memory_gb < 60.0:
+        tier = "high-48gb"
         default_parallel = min(4, max(2, effective_cores // 2))
         max_loaded = 2
         ctx = 65536
-        single_model = "qwen2.5-coder:14b"
+        single_model = "gemma4-32k:latest"
+        parallel_model = "gemma4-32k:latest"
+    elif effective_memory_gb < 90.0:
+        tier = "high-64gb"
+        default_parallel = min(6, max(2, effective_cores // 2))
+        max_loaded = 2
+        ctx = 98304
+        single_model = "gemma4-32k:latest"
+        parallel_model = "gemma4-32k:latest"
+    else:
+        tier = "ultra-96gb+"
+        default_parallel = min(8, max(2, effective_cores // 2))
+        max_loaded = 3
+        ctx = 131072
+        single_model = "gemma4-32k:latest"
         parallel_model = "gemma4-32k:latest"
 
     if max_cores_override is not None and max_parallel_override is None:
@@ -585,6 +624,72 @@ class WorkerSlotGate:
                     pass
 
 
+def load_local_overrides(
+    worker_dir: Path | None = None,
+    environ: MutableMapping[str, str] | None = None,
+) -> dict[str, str]:
+    """Load optional git-ignored `.env.local` and `worker.local.json` overrides safely.
+
+    Explicit non-empty entries already present in `environ` always take precedence.
+    Empty/whitespace-only entries in `environ` do not block local overrides.
+    Never raises on malformed files and never prints to stdout.
+    """
+    base_dir = Path(worker_dir) if worker_dir is not None else Path(__file__).resolve().parent
+    target_env: MutableMapping[str, str] = os.environ if environ is None else environ
+    applied: dict[str, str] = {}
+
+    def _apply_key(key: str, value: str) -> None:
+        cleaned_key = key.strip()
+        if not cleaned_key:
+            return
+        if not (target_env.get(cleaned_key) or "").strip():
+            target_env[cleaned_key] = value
+            applied[cleaned_key] = value
+
+    dotenv_path = base_dir / ".env.local"
+    try:
+        if dotenv_path.is_file():
+            content = dotenv_path.read_text(encoding="utf-8")
+            for raw_line in content.splitlines():
+                line = raw_line.strip()
+                if not line or line.startswith("#"):
+                    continue
+                if line.startswith("export ") or line.startswith("export\t"):
+                    line = line[6:].strip()
+                if "=" not in line:
+                    continue
+                key, value = line.split("=", 1)
+                key = key.strip()
+                value = value.strip()
+                if not key:
+                    continue
+                if len(value) >= 2 and value[0] == value[-1] and value[0] in {"'", '"'}:
+                    value = value[1:-1]
+                _apply_key(key, value)
+    except Exception:  # noqa: BLE001
+        pass
+
+    json_path = base_dir / "worker.local.json"
+    try:
+        if json_path.is_file():
+            payload = json.loads(json_path.read_text(encoding="utf-8"))
+            if isinstance(payload, dict):
+                for raw_key, raw_val in payload.items():
+                    if raw_val is None:
+                        continue
+                    if isinstance(raw_val, bool):
+                        val_str = "1" if raw_val else "0"
+                    elif isinstance(raw_val, (str, int, float)):
+                        val_str = str(raw_val)
+                    else:
+                        continue
+                    _apply_key(str(raw_key), val_str)
+    except Exception:  # noqa: BLE001
+        pass
+
+    return applied
+
+
 def _cli() -> int:
     parser = argparse.ArgumentParser(
         description="Inspect host hardware and ollama-worker scaling profile."
@@ -595,6 +700,7 @@ def _cli() -> int:
         help="Print the resolved scaling profile as JSON.",
     )
     args = parser.parse_args()
+    load_local_overrides()
     profile = build_scaling_profile()
     if args.json:
         print(json.dumps(profile.to_dict(), indent=2))
@@ -613,6 +719,7 @@ __all__ = [
     "WorkerSlotGate",
     "build_scaling_profile",
     "detect_host_hardware",
+    "load_local_overrides",
 ]
 
 

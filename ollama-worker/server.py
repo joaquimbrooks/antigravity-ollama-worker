@@ -28,6 +28,7 @@ from hardware import (  # noqa: E402
     WorkerScalingProfile,
     WorkerSlotGate,
     build_scaling_profile,
+    load_local_overrides,
 )
 from policies import (  # noqa: E402
     BLOCKED_COMMAND_PATTERNS,
@@ -80,7 +81,7 @@ def create_harness(core: OllamaWorkerCore | None = None) -> Any:
 def create_mcpserver_fallback(core: OllamaWorkerCore | None = None) -> MCPServer:
     """Build a standalone `mcp.server.mcpserver.MCPServer` without mcp-harness."""
     worker_core = core or OllamaWorkerCore()
-    mcp_server = MCPServer(SERVER_NAME, log_level="WARNING")
+    mcp_server = MCPServer(SERVER_NAME, instructions=SERVER_INSTRUCTIONS, log_level="WARNING")
 
     @mcp_server.tool()
     def list_local_ollama_models() -> str:
@@ -109,7 +110,7 @@ def create_mcpserver_fallback(core: OllamaWorkerCore | None = None) -> MCPServer
                 contracts, ordered steps, and verification command).
             workspace_path: Absolute path to the target project workspace directory.
             model: Local Ollama model tag (e.g. 'gemma4-32k:latest', 'qwen3:8b').
-                Leave empty to use the worker default.
+                Leave empty to auto-select the best fitting installed tool-capable model.
             base_url: Local OpenAI-compatible Ollama endpoint URL. Leave empty to use
                 the worker default.
             idle_timeout_seconds: Max seconds without step/chunk activity before aborting (0 = default).
@@ -195,6 +196,7 @@ def create_mcpserver_fallback(core: OllamaWorkerCore | None = None) -> MCPServer
     return mcp_server
 
 
+load_local_overrides()
 _shared_core = OllamaWorkerCore()
 atexit.register(_shared_core.force_kill_active_processes)
 
@@ -229,6 +231,7 @@ __all__ = [
     "WorkerScalingProfile",
     "WorkerSlotGate",
     "build_scaling_profile",
+    "load_local_overrides",
     "is_blocked_command",
     "build_worker_policies",
     "OllamaWorkerCore",
